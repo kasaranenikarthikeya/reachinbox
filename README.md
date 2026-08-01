@@ -73,7 +73,52 @@ Designed specifically for bulk reachout campaigns with staggered delays, rate-li
 
 ---
 
-## 🚀 Quick Start Guide
+## 🌐 Production Deployment Guide
+
+### Option 1: Docker Compose (Easiest Full Stack Deployment)
+
+Run the entire platform (Frontend + Express Backend + PostgreSQL + Redis) with a single command:
+
+```bash
+# 1. Clone the repository
+git clone https://github.com/your-username/reachinbox.git
+cd reachinbox
+
+# 2. Build & Launch all containers in detached mode
+docker-compose up --build -d
+```
+- **Frontend App**: `http://localhost:5173`
+- **Backend API**: `http://localhost:5000`
+
+---
+
+### Option 2: Cloud Deployment (Render + Vercel)
+
+#### A. Backend Deployment (Render Web Service)
+1. Push code to your GitHub repository.
+2. Go to [Render Dashboard](https://dashboard.render.com/) $\rightarrow$ **New Web Service**.
+3. Select your repository and root directory as `backend`.
+4. Build Command: `npm install && npx prisma generate && npm run build`
+5. Start Command: `npm start`
+6. Add Environment Variables:
+   - `DATABASE_URL`: `postgresql://reachinbox_nifv_user:...@dpg-d9kti3lg1s2s73fo1qmg-a.oregon-postgres.render.com/reachinbox_nifv?sslmode=require`
+   - `REDIS_URL`: `redis://default:...@your-upstash-redis.upstash.io:6379` (or Upstash Free Redis)
+   - `JWT_SECRET`: `super-secret-reachinbox-key-2026`
+   - `CLIENT_URL`: `https://your-frontend.vercel.app`
+
+#### B. Frontend Deployment (Vercel / Render Static Site)
+1. Go to [Vercel Dashboard](https://vercel.com/new) $\rightarrow$ Import Project.
+2. Root Directory: `frontend`
+3. Framework Preset: **Vite**
+4. Build Command: `npm run build`
+5. Output Directory: `dist`
+6. Environment Variable:
+   - `VITE_API_URL`: `https://your-backend-service.onrender.com`
+7. Click **Deploy**.
+
+---
+
+## 🚀 Quick Start Guide (Local Development)
 
 ### Prerequisites
 - **Node.js**: `v18+` or `v20+`
