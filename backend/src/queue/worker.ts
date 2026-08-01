@@ -16,10 +16,16 @@ export async function processEmailJob(jobContext: {
   console.log(`[Worker] Processing Email ID: ${emailId} (Job: ${jobContext.id})`);
 
   // 1. Fetch Email and Sender from DB
-  const email = await prisma.email.findUnique({
-    where: { id: emailId },
-    include: { sender: true },
-  });
+  let email: any = null;
+  try {
+    email = await prisma.email.findUnique({
+      where: { id: emailId },
+      include: { sender: true },
+    });
+  } catch (dbErr: any) {
+    console.warn(`[Worker] DB connection error fetching email ${emailId}: ${dbErr.message}`);
+    return;
+  }
 
   if (!email) {
     console.warn(`[Worker] Email ${emailId} not found in DB. Skipping.`);
@@ -28,42 +34,71 @@ export async function processEmailJob(jobContext: {
 
   // 2. IDEMPOTENCY CHECK: Skip if already SENT
   if (email.status === 'SENT') {
-    console.log(`[Worker] Idempotency check: Email ${emailId} is already SENT. Skipping.`);
+    console.log(`[Worker] Idempotency check: Email ${emailId} is already SENT. Skipping duplicate execution.`);
     return;
   }
 
-  // 3. HOURLY RATE LIMIT CHECK (Skip if limit is 0 or high)
-  if (hourlyLimit > 0) {
-    const rateLimitResult = await checkAndIncrementRateLimit(senderId, hourlyLimit);
-
-    if (!rateLimitResult.allowed) {
-      console.warn(
-        `[Worker] Rate limit reached for Sender ${senderId} (${rateLimitResult.currentCount}/${hourlyLimit}). Rescheduling in ${Math.round(rateLimitResult.resetInMs / 1000)}s.`
-      );
-
-      if (jobContext.moveToDelayed) {
-        await jobContext.moveToDelayed(Date.now() + rateLimitResult.resetInMs, token);
-      }
-
-      emitEmailStatusUpdate(userId, {
-        id: email.id,
-        status: 'SCHEDULED',
-        info: 'Rate limit reached. Rescheduled for top of next hour.',
-      });
-      return;
-    }
+  // 3. ATOMIC CLAIM LOCK: Atomically transition status from SCHEDULED or FAILED to PROCESSING
+  // This guarantees ONLY ONE worker thread can ever claim and send this email.
+  let claimResult = { count: 0 };
+  try {
+    claimResult = await prisma.email.updateMany({
+      where: {
+        id: emailId,
+        status: { in: ['SCHEDULED', 'FAILED'] },
+      },
+      data: { status: 'PROCESSING' },
+    });
+  } catch (claimErr: any) {
+    console.warn(`[Worker] DB lock claim error for email ${emailId}: ${claimErr.message}`);
+    return;
   }
 
-  // 4. Update status to PROCESSING
-  await prisma.email.update({
-    where: { id: emailId },
-    data: { status: 'PROCESSING' },
-  });
+  if (claimResult.count === 0) {
+    console.log(`[Worker] Idempotency Lock: Email ${emailId} is already PROCESSING or SENT by another worker thread. Skipping duplicate dispatch.`);
+    return;
+  }
 
   emitEmailStatusUpdate(userId, {
     id: email.id,
     status: 'PROCESSING',
   });
+
+  // 4. HOURLY RATE LIMIT CHECK
+  if (hourlyLimit > 0) {
+    try {
+      const rateLimitResult = await checkAndIncrementRateLimit(senderId, hourlyLimit);
+
+      if (!rateLimitResult.allowed) {
+        console.warn(
+          `[Worker] Rate limit reached for Sender ${senderId} (${rateLimitResult.currentCount}/${hourlyLimit}). Rescheduling in ${Math.round(rateLimitResult.resetInMs / 1000)}s.`
+        );
+
+        // Revert status back to SCHEDULED since dispatch is deferred
+        await prisma.email.update({
+          where: { id: emailId },
+          data: { status: 'SCHEDULED' },
+        });
+
+        if (jobContext.moveToDelayed) {
+          try {
+            await jobContext.moveToDelayed(Date.now() + rateLimitResult.resetInMs, token);
+          } catch (lockErr: any) {
+            console.warn(`[Worker] Delayed reschedule notice: ${lockErr.message}`);
+          }
+        }
+
+        emitEmailStatusUpdate(userId, {
+          id: email.id,
+          status: 'SCHEDULED',
+          info: 'Rate limit reached. Rescheduled for top of next hour.',
+        });
+        return;
+      }
+    } catch (limiterErr: any) {
+      console.warn(`[Worker] Rate limiter notice: ${limiterErr.message}`);
+    }
+  }
 
   // 5. Send via Nodemailer
   try {
@@ -91,41 +126,48 @@ export async function processEmailJob(jobContext: {
     }
 
     // 6. Update DB to SENT
-    const updatedEmail = await prisma.email.update({
-      where: { id: emailId },
-      data: {
-        status: 'SENT',
-        sentAt: new Date(),
-        etherealPreviewUrl: previewUrl ? String(previewUrl) : null,
-        errorMessage: null,
-      },
-    });
+    let updatedEmail: any = null;
+    try {
+      updatedEmail = await prisma.email.update({
+        where: { id: emailId },
+        data: {
+          status: 'SENT',
+          sentAt: new Date(),
+          etherealPreviewUrl: previewUrl ? String(previewUrl) : null,
+          errorMessage: null,
+        },
+      });
+    } catch (dbUpdateErr: any) {
+      console.warn(`[Worker] Failed updating DB status to SENT for ${emailId}: ${dbUpdateErr.message}`);
+    }
 
     emitEmailStatusUpdate(userId, {
-      id: updatedEmail.id,
+      id: updatedEmail?.id || emailId,
       status: 'SENT',
-      sentAt: updatedEmail.sentAt,
-      etherealPreviewUrl: updatedEmail.etherealPreviewUrl,
+      sentAt: updatedEmail?.sentAt || new Date(),
+      etherealPreviewUrl: updatedEmail?.etherealPreviewUrl || (previewUrl ? String(previewUrl) : null),
     });
 
   } catch (err: any) {
     console.error(`[Worker] Failed to send email ${emailId}:`, err.message);
 
-    const failedEmail = await prisma.email.update({
-      where: { id: emailId },
-      data: {
+    try {
+      const failedEmail = await prisma.email.update({
+        where: { id: emailId },
+        data: {
+          status: 'FAILED',
+          errorMessage: err.message || 'SMTP delivery failed',
+        },
+      });
+
+      emitEmailStatusUpdate(userId, {
+        id: failedEmail.id,
         status: 'FAILED',
-        errorMessage: err.message || 'SMTP delivery failed',
-      },
-    });
-
-    emitEmailStatusUpdate(userId, {
-      id: failedEmail.id,
-      status: 'FAILED',
-      errorMessage: failedEmail.errorMessage,
-    });
-
-    throw err;
+        errorMessage: failedEmail.errorMessage,
+      });
+    } catch (dbFailErr: any) {
+      console.warn(`[Worker] Error recording failed status for ${emailId}: ${dbFailErr.message}`);
+    }
   }
 }
 
@@ -147,6 +189,8 @@ function initializeBullWorker() {
       {
         connection: redisConnection,
         concurrency: parseInt(process.env.WORKER_CONCURRENCY || '5', 10),
+        lockDuration: 60000,
+        stalledInterval: 30000,
       }
     );
 

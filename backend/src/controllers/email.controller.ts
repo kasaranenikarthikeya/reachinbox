@@ -4,6 +4,7 @@ import { prisma } from '../config/db';
 import { addEmailJobToQueue, emailQueue } from '../queue/emailQueue';
 import { createEtherealAccount } from '../config/mail';
 import { processEmailJob } from '../queue/worker';
+import { emitEmailStatusUpdate } from '../socket';
 
 export async function scheduleEmails(req: AuthenticatedRequest, res: Response) {
   try {
@@ -24,6 +25,19 @@ export async function scheduleEmails(req: AuthenticatedRequest, res: Response) {
 
     if (!subject || !body || !recipients || !Array.isArray(recipients) || recipients.length === 0) {
       return res.status(400).json({ error: 'Subject, body, and recipients array are required' });
+    }
+
+    // Deduplicate recipient email addresses to prevent duplicate dispatches
+    const uniqueRecipients = Array.from(
+      new Set(
+        recipients
+          .map((r: string) => (typeof r === 'string' ? r.trim().toLowerCase() : ''))
+          .filter((r: string) => r.length > 0 && r.includes('@'))
+      )
+    );
+
+    if (uniqueRecipients.length === 0) {
+      return res.status(400).json({ error: 'Please provide at least one valid recipient email address' });
     }
 
     // Auto-create / resolve Sender if not provided or missing
@@ -58,8 +72,8 @@ export async function scheduleEmails(req: AuthenticatedRequest, res: Response) {
 
     const createdEmails = [];
 
-    for (let i = 0; i < recipients.length; i++) {
-      const recipient = recipients[i].trim();
+    for (let i = 0; i < uniqueRecipients.length; i++) {
+      const recipient = uniqueRecipients[i];
       if (!recipient) continue;
 
       const staggerDelayMs = i * delayInMs;
@@ -101,6 +115,13 @@ export async function scheduleEmails(req: AuthenticatedRequest, res: Response) {
 
       createdEmails.push(updatedEmail);
     }
+
+    // Realtime Socket Notification
+    emitEmailStatusUpdate(userId, {
+      type: 'CAMPAIGN_SCHEDULED',
+      count: createdEmails.length,
+      emails: createdEmails,
+    });
 
     return res.status(201).json({
       message: `Successfully scheduled ${createdEmails.length} email(s)`,
@@ -184,11 +205,15 @@ export async function cancelEmail(req: AuthenticatedRequest, res: Response) {
       }
     }
 
-    await prisma.email.delete({ where: { id } });
+    await prisma.email.deleteMany({ where: { id, userId } });
+
+    if (typeof emitEmailStatusUpdate === 'function') {
+      emitEmailStatusUpdate(userId, { type: 'EMAIL_CANCELLED', id });
+    }
 
     return res.json({ message: 'Scheduled email cancelled successfully' });
   } catch (error: any) {
-    console.error('Cancel Email Error:', error);
+    console.error('Cancel Email Error:', error.message || error);
     return res.status(500).json({ error: error.message || 'Failed to cancel email' });
   }
 }
@@ -207,6 +232,12 @@ export async function sendNowEmail(req: AuthenticatedRequest, res: Response) {
     if (!email) {
       return res.status(404).json({ error: 'Email not found' });
     }
+
+    if (email.status === 'SENT' || email.status === 'PROCESSING') {
+      return res.json({ message: 'Email is already processed or currently being sent' });
+    }
+
+    emitEmailStatusUpdate(userId, { type: 'EMAIL_PROCESSING', id });
 
     // Process job immediately
     processEmailJob({
@@ -265,6 +296,8 @@ export async function retryFailedEmail(req: AuthenticatedRequest, res: Response)
       where: { id },
       data: { bullJobId: String(job.id) },
     });
+
+    emitEmailStatusUpdate(userId, { type: 'EMAIL_RETRIED', id });
 
     return res.json({ message: 'Email re-queued for delivery' });
   } catch (error: any) {

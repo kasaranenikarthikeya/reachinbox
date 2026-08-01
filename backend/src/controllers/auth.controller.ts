@@ -2,8 +2,24 @@ import { Request, Response } from 'express';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
 import { prisma } from '../config/db';
+import { createEtherealAccount } from '../config/mail';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'super-secret-reachinbox-key-2026';
+
+// Helper for DB query auto-reconnect retry
+async function safeDbQuery<T>(fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (err: any) {
+    console.warn(`[Auth DB Retry] Retrying Prisma connection: ${err.message}`);
+    try {
+      await prisma.$connect();
+      return await fn();
+    } catch (retryErr) {
+      throw err;
+    }
+  }
+}
 
 // 1. User Registration
 export async function register(req: Request, res: Response) {
@@ -18,22 +34,49 @@ export async function register(req: Request, res: Response) {
       return res.status(400).json({ error: 'Password must be at least 4 characters long' });
     }
 
-    const existingUser = await prisma.user.findUnique({ where: { email: cleanEmail } });
+    // Check if user already exists with retry protection
+    const existingUser = await safeDbQuery(() =>
+      prisma.user.findUnique({ where: { email: cleanEmail } })
+    );
+
     if (existingUser) {
-      return res.status(400).json({ error: 'An account with this email address already exists. Please log in.' });
+      return res
+        .status(400)
+        .json({ error: 'An account with this email address already exists. Please log in.' });
     }
 
     const hashedPassword = await bcrypt.hash(password, 10);
     const cleanName = name?.trim() || cleanEmail.split('@')[0];
 
-    const user = await prisma.user.create({
-      data: {
-        email: cleanEmail,
-        name: cleanName,
-        password: hashedPassword,
-        avatar: `https://ui-avatars.com/api/?name=${encodeURIComponent(cleanName)}&background=00b050&color=fff&size=128`,
-      },
-    });
+    // Create User with retry protection
+    const user = await safeDbQuery(() =>
+      prisma.user.create({
+        data: {
+          email: cleanEmail,
+          name: cleanName,
+          password: hashedPassword,
+          avatar: `https://ui-avatars.com/api/?name=${encodeURIComponent(cleanName)}&background=00b050&color=fff&size=128`,
+        },
+      })
+    );
+
+    // Auto-generate initial Ethereal Test Sender so new users can send right away
+    try {
+      const ethereal = await createEtherealAccount();
+      await prisma.sender.create({
+        data: {
+          userId: user.id,
+          name: `Ethereal Test Sender (${ethereal.smtpUser.split('@')[0]})`,
+          smtpHost: ethereal.smtpHost,
+          smtpPort: ethereal.smtpPort,
+          smtpUser: ethereal.smtpUser,
+          smtpPass: ethereal.smtpPass,
+          fromEmail: ethereal.fromEmail,
+        },
+      });
+    } catch (etherealErr) {
+      console.warn('Auto ethereal sender creation notice:', etherealErr);
+    }
 
     const token = jwt.sign({ id: user.id, email: user.email, name: user.name }, JWT_SECRET, {
       expiresIn: '7d',
@@ -43,11 +86,15 @@ export async function register(req: Request, res: Response) {
     return res.status(201).json({ token, user: userWithoutPassword });
   } catch (error: any) {
     console.error('Register Error:', error);
-    return res.status(500).json({ error: error.message || 'Registration failed' });
+    const userMsg =
+      error.code === 'P1001' || error.message?.includes('database')
+        ? 'Database server is reconnecting. Please click Create Account again in 3 seconds.'
+        : error.message || 'Registration failed';
+    return res.status(500).json({ error: userMsg });
   }
 }
 
-// 2. Flexible Email/Password Login (Supports attaching password to existing Google accounts)
+// 2. Flexible Email/Password Login
 export async function login(req: Request, res: Response) {
   try {
     const { email, password } = req.body;
@@ -57,18 +104,25 @@ export async function login(req: Request, res: Response) {
       return res.status(400).json({ error: 'Please enter both Email ID and Password' });
     }
 
-    let user = await prisma.user.findUnique({ where: { email: cleanEmail } });
+    let user = await safeDbQuery(() =>
+      prisma.user.findUnique({ where: { email: cleanEmail } })
+    );
+
     if (!user) {
-      return res.status(401).json({ error: 'No account found with this email address. Please register first.' });
+      return res
+        .status(401)
+        .json({ error: 'No account found with this email address. Please register first.' });
     }
 
-    // If account was created via Google OAuth and has no password set yet, set the password now
+    // If account was created via Google OAuth without password, attach password now
     if (!user.password) {
       const hashedPassword = await bcrypt.hash(password, 10);
-      user = await prisma.user.update({
-        where: { id: user.id },
-        data: { password: hashedPassword },
-      });
+      user = await safeDbQuery(() =>
+        prisma.user.update({
+          where: { id: user!.id },
+          data: { password: hashedPassword },
+        })
+      );
     } else {
       const isValidPassword = await bcrypt.compare(password, user.password);
       if (!isValidPassword) {
@@ -112,17 +166,43 @@ export async function googleAuth(req: Request, res: Response) {
       return res.status(400).json({ error: 'Valid email is required' });
     }
 
-    let user = await prisma.user.findUnique({ where: { email: userEmail } });
+    let user = await safeDbQuery(() =>
+      prisma.user.findUnique({ where: { email: userEmail } })
+    );
 
     if (!user) {
-      user = await prisma.user.create({
-        data: {
-          googleId: userGoogleId || `google-${Date.now()}`,
-          email: userEmail,
-          name: userName || userEmail.split('@')[0],
-          avatar: userAvatar || `https://ui-avatars.com/api/?name=${encodeURIComponent(userEmail.split('@')[0])}&background=00b050&color=fff&size=128`,
-        },
-      });
+      user = await safeDbQuery(() =>
+        prisma.user.create({
+          data: {
+            googleId: userGoogleId || `google-${Date.now()}`,
+            email: userEmail,
+            name: userName || userEmail.split('@')[0],
+            avatar:
+              userAvatar ||
+              `https://ui-avatars.com/api/?name=${encodeURIComponent(
+                userEmail.split('@')[0]
+              )}&background=00b050&color=fff&size=128`,
+          },
+        })
+      );
+
+      // Auto-generate initial Ethereal Test Sender
+      try {
+        const ethereal = await createEtherealAccount();
+        await prisma.sender.create({
+          data: {
+            userId: user.id,
+            name: `Ethereal Test Sender (${ethereal.smtpUser.split('@')[0]})`,
+            smtpHost: ethereal.smtpHost,
+            smtpPort: ethereal.smtpPort,
+            smtpUser: ethereal.smtpUser,
+            smtpPass: ethereal.smtpPass,
+            fromEmail: ethereal.fromEmail,
+          },
+        });
+      } catch (etherealErr) {
+        console.warn('Auto ethereal sender creation notice:', etherealErr);
+      }
     }
 
     const token = jwt.sign({ id: user.id, email: user.email, name: user.name }, JWT_SECRET, {
