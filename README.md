@@ -145,11 +145,16 @@ npm run dev
 
 ## 🎥 Demo Video & Scenarios Covered
 
-The demo video showcases:
+The demo video recording is saved directly in the project repository root:
+📁 **[demo_recording.webp](file:///c:/reachinbox/demo_recording.webp)**
+
+![ReachInbox Demo Video](file:///c:/reachinbox/demo_recording.webp)
+
+**Scenarios Showcased**:
 1. **Creating Scheduled Emails**: Bulk email scheduling via CSV upload and manual entry.
 2. **Real-time Dashboard**: Live status transitions (`SCHEDULED` $\rightarrow$ `PROCESSING` $\rightarrow$ `SENT`) via Socket.IO.
 3. **Restart Persistence**: Stopping the backend process with pending emails $\rightarrow$ restarting backend $\rightarrow$ pending emails resume execution seamlessly.
-4. **Rate Limiting & Delay Under Load**: Demonstrating staggered 4s delay and hourly limit cap deferral.
+4. **Rate Limiting & Delay Under Load**: Demonstrating staggered delay and hourly limit cap deferral.
 
 ---
 
