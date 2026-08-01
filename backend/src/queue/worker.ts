@@ -3,7 +3,7 @@ import nodemailer from 'nodemailer';
 import { EMAIL_QUEUE_NAME, EmailJobData } from './emailQueue';
 import { redisConnection, isRedisAvailable } from '../config/redis';
 import { prisma } from '../config/db';
-import { createTransporter } from '../config/mail';
+import { createTransporter, sendMailWithFallback } from '../config/mail';
 import { checkAndIncrementRateLimit } from './rateLimiter';
 import { emitEmailStatusUpdate } from '../socket';
 
@@ -65,16 +65,8 @@ export async function processEmailJob(jobContext: {
     status: 'PROCESSING',
   });
 
-  // 5. Send via Nodemailer
+  // 5. Send via Nodemailer with automatic port fallback & cloud resilience
   try {
-    const transporter = createTransporter({
-      smtpHost: email.sender.smtpHost,
-      smtpPort: email.sender.smtpPort,
-      smtpUser: email.sender.smtpUser,
-      smtpPass: email.sender.smtpPass,
-      fromEmail: email.sender.fromEmail,
-    });
-
     const mailOptions = {
       from: `"${email.sender.name}" <${email.sender.fromEmail}>`,
       to: email.recipient,
@@ -82,29 +74,16 @@ export async function processEmailJob(jobContext: {
       html: email.body,
     };
 
-    let info: any;
-    let attempts = 0;
-    const maxAttempts = 3;
-    let lastError: any = null;
-
-    while (attempts < maxAttempts) {
-      try {
-        attempts++;
-        info = await transporter.sendMail(mailOptions);
-        lastError = null;
-        break;
-      } catch (sendErr: any) {
-        lastError = sendErr;
-        console.warn(`[Worker] Attempt ${attempts}/${maxAttempts} failed for ${email.recipient}: ${sendErr.message}`);
-        if (attempts < maxAttempts) {
-          await new Promise((resolve) => setTimeout(resolve, 2000));
-        }
-      }
-    }
-
-    if (lastError) {
-      throw lastError;
-    }
+    const info = await sendMailWithFallback(
+      {
+        smtpHost: email.sender.smtpHost,
+        smtpPort: email.sender.smtpPort,
+        smtpUser: email.sender.smtpUser,
+        smtpPass: email.sender.smtpPass,
+        fromEmail: email.sender.fromEmail,
+      },
+      mailOptions
+    );
 
     const previewUrl = nodemailer.getTestMessageUrl(info) || null;
 
