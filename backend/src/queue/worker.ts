@@ -3,7 +3,7 @@ import nodemailer from 'nodemailer';
 import { EMAIL_QUEUE_NAME, EmailJobData } from './emailQueue';
 import { redisConnection, isRedisAvailable } from '../config/redis';
 import { prisma } from '../config/db';
-import { createTransporter, sendMailWithFallback } from '../config/mail';
+import { createTransporter } from '../config/mail';
 import { checkAndIncrementRateLimit } from './rateLimiter';
 import { emitEmailStatusUpdate } from '../socket';
 
@@ -65,8 +65,16 @@ export async function processEmailJob(jobContext: {
     status: 'PROCESSING',
   });
 
-  // 5. Send via Nodemailer with automatic port fallback & cloud resilience
+  // 5. Send via Nodemailer
   try {
+    const transporter = createTransporter({
+      smtpHost: email.sender.smtpHost,
+      smtpPort: email.sender.smtpPort,
+      smtpUser: email.sender.smtpUser,
+      smtpPass: email.sender.smtpPass,
+      fromEmail: email.sender.fromEmail,
+    });
+
     const mailOptions = {
       from: `"${email.sender.name}" <${email.sender.fromEmail}>`,
       to: email.recipient,
@@ -74,17 +82,7 @@ export async function processEmailJob(jobContext: {
       html: email.body,
     };
 
-    const info = await sendMailWithFallback(
-      {
-        smtpHost: email.sender.smtpHost,
-        smtpPort: email.sender.smtpPort,
-        smtpUser: email.sender.smtpUser,
-        smtpPass: email.sender.smtpPass,
-        fromEmail: email.sender.fromEmail,
-      },
-      mailOptions
-    );
-
+    const info = await transporter.sendMail(mailOptions);
     const previewUrl = nodemailer.getTestMessageUrl(info) || null;
 
     console.log(`[Worker] Email sent to ${email.recipient}. MessageId: ${info.messageId}`);

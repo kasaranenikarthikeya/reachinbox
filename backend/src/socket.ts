@@ -8,10 +8,18 @@ export function initSocketIO(server: http.Server): SocketIOServer {
     cors: {
       origin: (origin, callback) => {
         if (!origin) return callback(null, true);
-        callback(null, true);
+        if (
+          origin.endsWith('.vercel.app') ||
+          origin.endsWith('.onrender.com') ||
+          origin.includes('localhost') ||
+          origin === process.env.CLIENT_URL
+        ) {
+          return callback(null, true);
+        }
+        return callback(null, true);
       },
-      credentials: true,
       methods: ['GET', 'POST'],
+      credentials: true,
     },
   });
 

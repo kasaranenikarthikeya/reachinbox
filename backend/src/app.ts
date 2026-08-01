@@ -9,35 +9,34 @@ dotenv.config();
 
 const app = express();
 
-// Configure CORS for production & local development
+// Configure CORS for local development and cloud deployments (Vercel, Render)
+const allowedOrigins = [
+  process.env.CLIENT_URL,
+  'http://localhost:5173',
+  'http://localhost:3000',
+  'https://reachinbox-gndq.vercel.app',
+].filter(Boolean) as string[];
+
 app.use(
   cors({
     origin: (origin, callback) => {
-      // Allow non-browser requests (Postman, curl, server-to-server)
       if (!origin) return callback(null, true);
-
-      const clientUrl = process.env.CLIENT_URL;
-      if (clientUrl && (clientUrl === '*' || clientUrl === origin)) {
-        return callback(null, true);
-      }
-
       if (
-        origin.startsWith('http://localhost:') ||
-        origin.startsWith('https://localhost:') ||
-        origin.endsWith('.onrender.com')
+        allowedOrigins.includes('*') ||
+        allowedOrigins.includes(origin) ||
+        origin.endsWith('.vercel.app') ||
+        origin.endsWith('.onrender.com') ||
+        origin.includes('localhost')
       ) {
         return callback(null, true);
       }
-
-      callback(null, true);
+      return callback(null, true);
     },
     credentials: true,
-    methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS', 'PATCH'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Accept'],
+    methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization'],
   })
 );
-
-app.options('*', cors());
 
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true }));
