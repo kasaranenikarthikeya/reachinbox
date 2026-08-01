@@ -17,9 +17,10 @@ export function createTransporter(config: SMTPConfig) {
       user: config.smtpUser,
       pass: config.smtpPass,
     },
-    connectionTimeout: 10000, // 10s connection timeout
-    greetingTimeout: 10000,
-    socketTimeout: 15000,
+    connectionTimeout: 30000, // 30s connection timeout for cloud networks
+    greetingTimeout: 30000,
+    socketTimeout: 30000,
+    dnsTimeout: 15000,
     tls: {
       rejectUnauthorized: false,
     },

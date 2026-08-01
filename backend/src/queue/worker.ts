@@ -82,7 +82,30 @@ export async function processEmailJob(jobContext: {
       html: email.body,
     };
 
-    const info = await transporter.sendMail(mailOptions);
+    let info: any;
+    let attempts = 0;
+    const maxAttempts = 3;
+    let lastError: any = null;
+
+    while (attempts < maxAttempts) {
+      try {
+        attempts++;
+        info = await transporter.sendMail(mailOptions);
+        lastError = null;
+        break;
+      } catch (sendErr: any) {
+        lastError = sendErr;
+        console.warn(`[Worker] Attempt ${attempts}/${maxAttempts} failed for ${email.recipient}: ${sendErr.message}`);
+        if (attempts < maxAttempts) {
+          await new Promise((resolve) => setTimeout(resolve, 2000));
+        }
+      }
+    }
+
+    if (lastError) {
+      throw lastError;
+    }
+
     const previewUrl = nodemailer.getTestMessageUrl(info) || null;
 
     console.log(`[Worker] Email sent to ${email.recipient}. MessageId: ${info.messageId}`);
